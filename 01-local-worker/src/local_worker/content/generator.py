@@ -21,6 +21,11 @@ logger = logging.getLogger("local_worker.generator")
 AFFILIATE_SHORTCODE_RE = re.compile(
     r'\{\{<\s*affiliate\s+name=["\']([^"\']+)["\']\s*>\}\}'
 )
+# Site copy must be English; a stray CJK spread usually means the model drifted.
+CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
+# After valid affiliate shortcodes are stripped, any opener left is malformed
+# (e.g. output truncated at `{{< affiliate name=`).
+SHORTCODE_OPENER_RE = re.compile(r"\{\{[<%]")
 MIN_LLM_WORDS = 200
 
 
@@ -236,10 +241,53 @@ class ContentGenerator:
                 )
             resp.raise_for_status()
             data = resp.json()
-        content = data["choices"][0]["message"]["content"]
+        choice = data["choices"][0]
+        if choice.get("finish_reason") == "length":
+            # A truncated reply often still parses as JSON with a cut-off body.
+            raise ValueError("LLM output truncated (finish_reason=length)")
+        content = choice["message"]["content"]
         if not isinstance(content, str) or not content.strip():
             raise ValueError("LLM returned empty content")
         return content
+
+    def _generate_structured(
+        self, system_prompt: str, user_prompt: str
+    ) -> tuple[str, str, str]:
+        """Generate a valid article, retrying once before using the fallback.
+
+        Free models intermittently ignore `response_format=json_object`, emit
+        unescaped quotes, or stop mid-shortcode, so a single bad reply should not
+        fail the item. Validation happens here (not after) so retries cover
+        unparsable JSON, Chinese text, truncated bodies, and malformed shortcodes.
+        """
+
+        def attempt(content: str) -> tuple[str, str, str]:
+            return self._finalize_llm_body(*self._parse_llm_json(content))
+
+        try:
+            return attempt(self._chat_completion(system_prompt, user_prompt))
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            logger.warning("LLM output unusable (%s); retrying once", exc)
+        try:
+            return attempt(self._chat_completion(system_prompt, user_prompt))
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            if not self.fallback_enabled:
+                raise
+            logger.warning(
+                "LLM output still unusable after retry (%s); falling back to %s",
+                exc,
+                self.fallback_model,
+            )
+        return attempt(
+            self._post_completion(
+                base_url=self.fallback_base_url,
+                model=self.fallback_model,
+                api_key=self.fallback_api_key,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                allow_reasoning=False,
+            )
+        )
 
     def _parse_llm_json(self, content: str) -> tuple[str, str, str]:
         text = content.strip()
@@ -258,6 +306,20 @@ class ContentGenerator:
         if not body:
             raise ValueError("LLM JSON missing body_markdown")
         return title[:120], body, summary
+
+    def _validate_body_markdown(self, body: str) -> None:
+        """Reject bodies that cannot be published as English Hugo Markdown."""
+        cjk = CJK_RE.search(body)
+        if cjk:
+            raise ValueError(
+                f"LLM body contains Chinese characters near {body[max(0, cjk.start() - 40):cjk.end() + 40]!r}"
+            )
+        leftover = SHORTCODE_OPENER_RE.search(AFFILIATE_SHORTCODE_RE.sub("", body))
+        if leftover:
+            start = max(0, leftover.start())
+            raise ValueError(
+                f"LLM body has a malformed shortcode near {body[start:start + 80]!r}"
+            )
 
     def _enforce_affiliate_tokens(self, body: str) -> str:
         """Ensure every affiliate shortcode name is in the active allowlist."""
@@ -278,6 +340,7 @@ class ContentGenerator:
     def _finalize_llm_body(
         self, title: str, body: str, summary: str
     ) -> tuple[str, str, str]:
+        self._validate_body_markdown(body)
         body = self._enforce_affiliate_tokens(body)
         if count_words(body) < MIN_LLM_WORDS:
             raise ValueError(
@@ -336,9 +399,7 @@ class ContentGenerator:
             "Write a complete educational article as JSON."
         )
 
-        content = self._chat_completion(system_prompt, user_prompt)
-        title, body, summary = self._parse_llm_json(content)
-        return self._finalize_llm_body(title, body, summary)
+        return self._generate_structured(system_prompt, user_prompt)
 
     def _is_topic_lead(self, raw: RawItem) -> bool:
         """Topic leads carry search metadata only, so the article must be written from scratch."""
@@ -376,9 +437,7 @@ class ContentGenerator:
             f"{body_label}: {raw.body[:3000]}"
         )
 
-        content = self._chat_completion(system_prompt, user_prompt)
-        title, body, summary = self._parse_llm_json(content)
-        return self._finalize_llm_body(title, body, summary)
+        return self._generate_structured(system_prompt, user_prompt)
 
     def _template_generate(self, raw: RawItem) -> tuple[str, str, str]:
         """Editorial structured synthesis ensuring clear sectioning and enough length."""

@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from typing import Self
 from unittest.mock import patch
 
 import httpx
@@ -230,3 +231,169 @@ def test_affiliate_tokens_loaded_once_per_generator(tmp_path: Path) -> None:
 
     assert loader.call_count == 1
     assert set(generator.valid_tokens) == {"tok-a"}
+
+
+def _llm_payload(words: int = 220) -> str:
+    return json.dumps(
+        {
+            "title": "A concise title",
+            "summary": "A short summary.",
+            "body_markdown": " ".join(["word"] * words),
+        }
+    )
+
+
+def test_invalid_json_is_retried_once() -> None:
+    raw = RawItem(
+        source_id="test",
+        source_url="https://example.com/guide",
+        title="Best Ergonomic Chair 2026",
+        summary="A guide on choosing ergonomic chairs.",
+        body="Breathable mesh, lumbar support adjustment, and 5-year warranty.",
+        body_format="markdown",
+        retrieved_at=utc_now(),
+        category="office",
+    )
+
+    with patch.dict(
+        "os.environ", {"OPENAI_API_KEY": "", "GEMINI_API_KEY": "", "LLM_API_KEY": "sk-test"}
+    ):
+        generator = ContentGenerator({"enable": True, "model": "free-model"})
+        replies = ['{"title": "T", "body_markdown": "she said "hi""}', _llm_payload()]
+        with patch.object(
+            generator, "_chat_completion", side_effect=replies
+        ) as chat:
+            title, body, _summary = generator.generate(raw)
+
+    assert chat.call_count == 2
+    assert title == "A concise title"
+    assert count_words(body) >= 200
+
+
+def test_invalid_json_twice_uses_fallback_provider() -> None:
+    raw = RawItem(
+        source_id="test",
+        source_url="https://example.com/guide",
+        title="Best Ergonomic Chair 2026",
+        summary="A guide on choosing ergonomic chairs.",
+        body="Breathable mesh, lumbar support adjustment, and 5-year warranty.",
+        body_format="markdown",
+        retrieved_at=utc_now(),
+        category="office",
+    )
+
+    with patch.dict(
+        "os.environ", {"OPENAI_API_KEY": "", "GEMINI_API_KEY": "", "LLM_API_KEY": "sk-test"}
+    ):
+        generator = ContentGenerator(
+            {
+                "model": "free-model",
+                "fallback_base_url": "https://fallback.example/v1",
+                "fallback_model": "fb-model",
+                "fallback_api_key_env": "",
+            }
+        )
+        with (
+            patch.object(generator, "_chat_completion", return_value="not json") as chat,
+            patch.object(
+                generator, "_post_completion", return_value=_llm_payload()
+            ) as post,
+        ):
+            title, _body, _summary = generator.generate(raw)
+
+    assert chat.call_count == 2
+    assert post.call_args.kwargs["base_url"] == "https://fallback.example/v1"
+    assert post.call_args.kwargs["model"] == "fb-model"
+    assert title == "A concise title"
+
+
+def _raw_item() -> RawItem:
+    return RawItem(
+        source_id="test",
+        source_url="https://example.com/guide",
+        title="Best Ergonomic Chair 2026",
+        summary="A guide on choosing ergonomic chairs.",
+        body="Breathable mesh, lumbar support adjustment, and 5-year warranty.",
+        body_format="markdown",
+        retrieved_at=utc_now(),
+        category="office",
+    )
+
+
+def _payload(body: str) -> str:
+    return json.dumps({"title": "A concise title", "summary": "S", "body_markdown": body})
+
+
+def test_chinese_body_is_regenerated() -> None:
+    with patch.dict(
+        "os.environ", {"OPENAI_API_KEY": "", "GEMINI_API_KEY": "", "LLM_API_KEY": "sk-test"}
+    ):
+        generator = ContentGenerator({"model": "free-model"})
+        replies = [
+            _payload(" ".join(["word"] * 220) + " 这是一个中文句子。"),
+            _payload(" ".join(["word"] * 220)),
+        ]
+        with patch.object(generator, "_chat_completion", side_effect=replies) as chat:
+            title, body, _summary = generator.generate(_raw_item())
+
+    assert chat.call_count == 2
+    assert title == "A concise title"
+    assert not any("\u4e00" <= ch <= "\u9fff" for ch in body)
+
+
+def test_truncated_shortcode_is_regenerated() -> None:
+    with patch.dict(
+        "os.environ", {"OPENAI_API_KEY": "", "GEMINI_API_KEY": "", "LLM_API_KEY": "sk-test"}
+    ):
+        generator = ContentGenerator({"model": "free-model"})
+        replies = [
+            _payload(" ".join(["word"] * 220) + " {{< affiliate name="),
+            _payload(" ".join(["word"] * 220)),
+        ]
+        with patch.object(generator, "_chat_completion", side_effect=replies) as chat:
+            _title, body, _summary = generator.generate(_raw_item())
+
+    assert chat.call_count == 2
+    assert "{{<" not in body
+
+
+def test_truncated_finish_reason_raises() -> None:
+    class _Resp:
+        is_error = False
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {
+                "choices": [
+                    {"message": {"content": "{}"}, "finish_reason": "length"}
+                ]
+            }
+
+    class _Client:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *args) -> bool:
+            return False
+
+        def post(self, *args, **kwargs) -> _Resp:
+            return _Resp()
+
+    generator = ContentGenerator({"model": "free-model"})
+    with (
+        patch("local_worker.content.generator.httpx.Client", _Client),
+        pytest.raises(ValueError, match="finish_reason=length"),
+    ):
+        generator._post_completion(
+            base_url="https://example.invalid/v1",
+            model="m",
+            api_key="",
+            system_prompt="s",
+            user_prompt="u",
+            allow_reasoning=False,
+        )
