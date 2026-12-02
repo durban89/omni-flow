@@ -95,6 +95,8 @@ python -m local_worker.pipeline.run serve
 
 拿到旧机器的 `config/settings.yaml`、`config/master-affiliate-db.json` 与 `.env` 直接拷贝更省事。之后顺序与本地一致：`scrape → brief →（写 drafts）→ content`，已有草稿和文章都会从 git 里恢复。
 
+注意 `raw_items.json` 不在 git 里，所以新 clone 上要先跑 `scrape` 生成它，`brief` 与 `content` 才有输入；`content` 会读到已入库的 `content_items.json`，不会重复生成已有文章。
+
 ## 本地管理面板（serve）
 
 一个开发期用的临时控制台，省得反复手敲命令：
