@@ -384,7 +384,8 @@ def test_brief_writes_brief_and_external_draft_wins(tmp_path: Path) -> None:
     assert "## User prompt" in brief_text
     assert f"{item_id}.json" in brief_text
 
-    draft_path = tmp_path / "data" / "drafts" / f"{item_id}.json"
+    draft_path = tmp_path / "01-local-worker" / "drafts" / f"{item_id}.json"
+    draft_path.parent.mkdir(parents=True, exist_ok=True)
     draft_path.write_text(
         json.dumps(
             {

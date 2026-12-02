@@ -18,6 +18,9 @@ modes:
 pipeline:
   output_dir: "01-local-worker/build/public"
   data_dir: "01-local-worker/build/data"
+  # Hand-written drafts are tracked in git (unlike data_dir) so they survive a
+  # machine change and can be reused by `content`.
+  drafts_dir: "01-local-worker/drafts"
   max_items_per_run: 50
   require_human_review: true
 

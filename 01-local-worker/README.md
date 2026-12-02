@@ -48,7 +48,7 @@
 | :--- | :--- | :--- |
 | `scrape` | `python -m local_worker.pipeline.run scrape` | 采集各数据源并去重，跳过已生成的来源 URL、已用过的 topic query 和 `lead_history.json` 中已采集的线索，输出只含新线索的 `build/data/raw_items.json` |
 | `content` | `python -m local_worker.pipeline.run content` | 规范化为 `ContentItem`，输出 `content_items.json`，并同步导出至 Hugo。**增量执行**：id（源 URL + 标题）已存在的条目会跳过，删除某条后重跑只补生成该条 |
-| `brief` | `python -m local_worker.pipeline.run brief` | 为每条尚未生成的线索写一份写作 brief 到 `build/data/briefs/<item_id>.md`（含完整提示词、输出契约与可用 affiliate token）。把成稿存成 `build/data/drafts/<item_id>.json` 后，`content` 会优先使用它而不再调用 LLM |
+| `brief` | `python -m local_worker.pipeline.run brief` | 为每条尚未生成的线索写一份写作 brief 到 `build/data/briefs/<item_id>.md`（含完整提示词、输出契约与可用 affiliate token）。把成稿存成 `drafts/<item_id>.json` 后，`content` 会优先使用它而不再调用 LLM |
 | `validate` | `python -m local_worker.pipeline.run validate` | 校验内容契约、字数、唯一性、SEO 与审核发布门禁 |
 | `export` | `python -m local_worker.pipeline.run export` | 将内容输出为 Hugo Markdown 文件 (`03-distribution/site/content/posts/*.md`) |
 | `build` | `python -m local_worker.pipeline.run build` | 调用 Hugo 构建静态站产物输出到 `build/public/` |
@@ -68,14 +68,16 @@
 cd 01-local-worker
 python -m local_worker.pipeline.run scrape    # 采集线索
 python -m local_worker.pipeline.run brief     # 生成 build/data/briefs/<item_id>.md
-# 按 brief 写稿，保存为 build/data/drafts/<item_id>.json：
+# 按 brief 写稿，保存为 01-local-worker/drafts/<item_id>.json：
 # {"title": "...", "summary": "...", "body_markdown": "..."}
 python -m local_worker.pipeline.run content   # 复用草稿，跳过 LLM，走同一套校验
 ```
 
 - `content` 对草稿执行与 LLM 相同的检查：纯英文（禁中文字符）、≥200 词、affiliate token 必须在 allowlist 内、Hugo 短代码必须完整闭合。不合格的草稿会被忽略并打 warning，此时才回退到 LLM（若已配置）。
 - 草稿优先于 LLM，但不绕过审核：新条目的状态仍是 `draft`，仍需 `review approve` 才会发布。
-- `briefs/` 与 `drafts/` 都位于 `build/data/`（已 gitignore），属于本地产物；重跑 `brief` 不会覆盖已存在的草稿。
+- `drafts/` 位于 `01-local-worker/drafts/` 并**纳入 git**，换了电脑 clone 下来即可继续用；文件名就是 `item_id`，同一来源 URL + 标题在任何机器上算出的 id 相同。目录可用 `pipeline.drafts_dir` 覆盖。
+- `briefs/` 位于 `build/data/briefs/`（已 gitignore），属于可重建的中间产物；重跑 `brief` 不会覆盖已存在的草稿。
+- 已生成的文章在 `03-distribution/site/content/posts/`，同样纳入 git，因此新机器上 `build` 能直接复现站点。`config/settings.yaml`、affiliate 数据库、`.env` 仍属本机配置，不随仓库走（按 `README` 与 `docs/kv-setup.md` 重建）。
 
 ## 本地管理面板（serve）
 

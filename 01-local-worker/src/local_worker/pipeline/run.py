@@ -116,6 +116,12 @@ def _data_dir(root: Path, settings: dict[str, Any]) -> Path:
     return _resolve(root, value)
 
 
+def _drafts_dir(root: Path, settings: dict[str, Any]) -> Path:
+    pipeline = _section(settings, "pipeline")
+    value = str(pipeline.get("drafts_dir") or "01-local-worker/drafts")
+    return _resolve(root, value)
+
+
 def _output_dir(root: Path, settings: dict[str, Any]) -> Path:
     pipeline = _section(settings, "pipeline")
     value = str(pipeline.get("output_dir") or "01-local-worker/build/public")
@@ -416,7 +422,7 @@ def run_content(root: Path, settings: dict[str, Any]) -> Path:
         master_db_path,
         reviews=saved_reviews,
         deferred_out=deferred_ids,
-        drafts_dir=data_dir / "drafts",
+        drafts_dir=_drafts_dir(root, settings),
     )
 
     if not new_items:
@@ -494,8 +500,9 @@ def run_content(root: Path, settings: dict[str, Any]) -> Path:
 def run_brief(root: Path, settings: dict[str, Any]) -> list[Path]:
     """Write a writing brief per pending lead so an agent can draft it by hand.
 
-    The resulting `build/data/drafts/<item_id>.json` files are picked up by
-    `content` instead of calling an LLM (and are validated the same way).
+    The resulting `01-local-worker/drafts/<item_id>.json` files are picked up by
+    `content` instead of calling an LLM (and are validated the same way). Drafts
+    are tracked in git so the workflow survives a machine change.
     """
     data_dir = _data_dir(root, settings)
     raw_payload = _read_json(data_dir / "raw_items.json")
@@ -511,7 +518,7 @@ def run_brief(root: Path, settings: dict[str, Any]) -> list[Path]:
             if isinstance(entry, dict):
                 existing_ids.add(str(entry.get("id") or ""))
 
-    drafts_dir = data_dir / "drafts"
+    drafts_dir = _drafts_dir(root, settings)
     briefs_dir = data_dir / "briefs"
     drafts_dir.mkdir(parents=True, exist_ok=True)
     briefs_dir.mkdir(parents=True, exist_ok=True)
