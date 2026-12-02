@@ -2,8 +2,10 @@ import json
 from pathlib import Path
 from typing import Any
 
+from local_worker.models import canonical_url, content_id
 from local_worker.pipeline.run import (
     run_all,
+    run_brief,
     run_content,
     run_export,
     run_review,
@@ -333,3 +335,67 @@ def test_full_pipeline_with_export_review_and_kv_sync(tmp_path: Path) -> None:
     post_content = post_file.read_text(encoding="utf-8")
     assert "draft: false" in post_content
     assert "reviewed: true" in post_content
+
+
+def test_brief_writes_brief_and_external_draft_wins(tmp_path: Path) -> None:
+    input_path = tmp_path / "input.json"
+    input_path.write_text(
+        json.dumps(
+            {
+                "items": [
+                    {
+                        "title": "Example Buying Guide",
+                        "summary": "A short summary for the example buying guide.",
+                        "url": "https://example.com/guide",
+                        "body_markdown": "Raw lead body used when no draft exists.",
+                        "category": "guides",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    settings: dict[str, Any] = {
+        "app": {"default_locale": "en"},
+        "pipeline": {"data_dir": str(tmp_path / "data"), "max_items_per_run": 10},
+        "scraper": {
+            "request_delay_ms": 0,
+            "respect_robots_txt": False,
+            "sources": [
+                {
+                    "id": "curated",
+                    "type": "json_file",
+                    "enabled": True,
+                    "path": str(input_path),
+                }
+            ],
+        },
+        "compliance": {"default_content_rating": "general"},
+    }
+
+    raw_path = run_scrape(tmp_path, settings)
+    raw_entry = json.loads(raw_path.read_text(encoding="utf-8"))["items"][0]
+    item_id = content_id(canonical_url(raw_entry["source_url"]), raw_entry["title"])
+
+    briefs = run_brief(tmp_path, settings)
+    assert len(briefs) == 1
+    brief_text = briefs[0].read_text(encoding="utf-8")
+    assert "## System prompt" in brief_text
+    assert "## User prompt" in brief_text
+    assert f"{item_id}.json" in brief_text
+
+    draft_path = tmp_path / "data" / "drafts" / f"{item_id}.json"
+    draft_path.write_text(
+        json.dumps(
+            {
+                "title": "Drafted Without An LLM",
+                "summary": "Drafted locally.",
+                "body_markdown": "word " * 240,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    content_path = run_content(tmp_path, settings)
+    content_payload = json.loads(content_path.read_text(encoding="utf-8"))
+    assert content_payload["items"][0]["title"] == "Drafted Without An LLM"

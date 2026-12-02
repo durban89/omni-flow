@@ -48,6 +48,7 @@
 | :--- | :--- | :--- |
 | `scrape` | `python -m local_worker.pipeline.run scrape` | 采集各数据源并去重，跳过已生成的来源 URL、已用过的 topic query 和 `lead_history.json` 中已采集的线索，输出只含新线索的 `build/data/raw_items.json` |
 | `content` | `python -m local_worker.pipeline.run content` | 规范化为 `ContentItem`，输出 `content_items.json`，并同步导出至 Hugo。**增量执行**：id（源 URL + 标题）已存在的条目会跳过，删除某条后重跑只补生成该条 |
+| `brief` | `python -m local_worker.pipeline.run brief` | 为每条尚未生成的线索写一份写作 brief 到 `build/data/briefs/<item_id>.md`（含完整提示词、输出契约与可用 affiliate token）。把成稿存成 `build/data/drafts/<item_id>.json` 后，`content` 会优先使用它而不再调用 LLM |
 | `validate` | `python -m local_worker.pipeline.run validate` | 校验内容契约、字数、唯一性、SEO 与审核发布门禁 |
 | `export` | `python -m local_worker.pipeline.run export` | 将内容输出为 Hugo Markdown 文件 (`03-distribution/site/content/posts/*.md`) |
 | `build` | `python -m local_worker.pipeline.run build` | 调用 Hugo 构建静态站产物输出到 `build/public/` |
@@ -58,6 +59,23 @@
 | `review` | `python -m local_worker.pipeline.run review` | 人工审核工作流（查看列表、通过审核、驳回） |
 | `serve` | `python -m local_worker.pipeline.run serve` | 启动本地管理面板，用按钮触发上述阶段并浏览采集/内容结果（仅本机访问） |
 | `all` | `python -m local_worker.pipeline.run all` | 串联完整流程：`sync-affiliate -> scrape -> content -> validate -> export -> build -> sync-kv` |
+
+## 用 Freebuff / 人工写稿代替 LLM
+
+当免费模型的输出太不稳定，可以让 agent 或自己按 brief 写稿，流水线只负责校验与发布：
+
+```bash
+cd 01-local-worker
+python -m local_worker.pipeline.run scrape    # 采集线索
+python -m local_worker.pipeline.run brief     # 生成 build/data/briefs/<item_id>.md
+# 按 brief 写稿，保存为 build/data/drafts/<item_id>.json：
+# {"title": "...", "summary": "...", "body_markdown": "..."}
+python -m local_worker.pipeline.run content   # 复用草稿，跳过 LLM，走同一套校验
+```
+
+- `content` 对草稿执行与 LLM 相同的检查：纯英文（禁中文字符）、≥200 词、affiliate token 必须在 allowlist 内、Hugo 短代码必须完整闭合。不合格的草稿会被忽略并打 warning，此时才回退到 LLM（若已配置）。
+- 草稿优先于 LLM，但不绕过审核：新条目的状态仍是 `draft`，仍需 `review approve` 才会发布。
+- `briefs/` 与 `drafts/` 都位于 `build/data/`（已 gitignore），属于本地产物；重跑 `brief` 不会覆盖已存在的草稿。
 
 ## 本地管理面板（serve）
 

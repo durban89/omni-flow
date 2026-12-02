@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Iterable
 from pathlib import Path
@@ -43,6 +44,22 @@ def unique_slug(base: str, used: set[str]) -> str:
     return candidate
 
 
+def read_draft(drafts_dir: str | Path, item_id: str) -> dict[str, Any] | None:
+    """Load an externally written draft (`<item_id>.json`) if one exists."""
+    path = Path(drafts_dir) / f"{item_id}.json"
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("[generator] cannot read draft %s: %s", path, exc)
+        return None
+    if not isinstance(payload, dict):
+        logger.warning("[generator] draft %s must be a JSON object; ignoring it", path)
+        return None
+    return payload
+
+
 def normalize_raw_items(
     items: Iterable[RawItem],
     settings: dict[str, Any],
@@ -50,6 +67,7 @@ def normalize_raw_items(
     *,
     reviews: dict[str, dict[str, Any]] | None = None,
     deferred_out: list[str] | None = None,
+    drafts_dir: str | Path | None = None,
 ) -> list[ContentItem]:
     app = _mapping(settings.get("app"))
     pipeline = _mapping(settings.get("pipeline"))
@@ -87,19 +105,44 @@ def normalize_raw_items(
         existing_review = reviews.get(item_id) if reviews else None
 
         llm_title = ""
-        if enable_llm and not existing_review:
-            logger.info("[generator] generating content via LLM for item_id: %s", item_id)
-            is_health_category = raw.category.strip().lower() in {"health", "medical", "wellness"}
-            try:
-                llm_title, body, summary = generator.set_health_mode(is_health_category).generate(raw)
-            except LLMGenerationError as exc:
-                # Leave the item out of content_items.json; the next run retries it.
-                logger.warning("[generator] skipping %s, will retry next run: %s", item_id, exc)
-                deferred_ids.append(item_id)
-                if deferred_out is not None:
-                    deferred_out.append(item_id)
-                continue
-        else:
+        generated = False
+        if not existing_review:
+            # A draft written outside the pipeline (e.g. the Freebuff agent via the
+            # `brief` stage) wins over the LLM; it goes through the same checks.
+            draft_payload = read_draft(drafts_dir, item_id) if drafts_dir else None
+            if draft_payload is not None:
+                try:
+                    llm_title, body, summary = generator.finalize_draft_payload(draft_payload)
+                    generated = True
+                    logger.info("[generator] using external draft for item_id: %s", item_id)
+                except (TypeError, ValueError) as exc:
+                    logger.warning(
+                        "[generator] ignoring draft for %s, it failed validation: %s",
+                        item_id,
+                        exc,
+                    )
+            if not generated and enable_llm:
+                logger.info("[generator] generating content via LLM for item_id: %s", item_id)
+                is_health_category = raw.category.strip().lower() in {
+                    "health",
+                    "medical",
+                    "wellness",
+                }
+                try:
+                    llm_title, body, summary = generator.set_health_mode(
+                        is_health_category
+                    ).generate(raw)
+                    generated = True
+                except LLMGenerationError as exc:
+                    # Leave the item out of content_items.json; the next run retries it.
+                    logger.warning(
+                        "[generator] skipping %s, will retry next run: %s", item_id, exc
+                    )
+                    deferred_ids.append(item_id)
+                    if deferred_out is not None:
+                        deferred_out.append(item_id)
+                    continue
+        if not generated:
             # Fallback path for reviewed items or when LLM is disabled: reuse raw body as-is.
             body = body_to_markdown(raw.body, raw.body_format)
             if not body:

@@ -16,7 +16,8 @@ from dotenv import load_dotenv
 
 from local_worker.config import MODE_ENV_VAR, load_settings, resolve_llm_settings
 from local_worker.content.export_hugo import export_to_hugo
-from local_worker.content.normalize import normalize_raw_items, unique_slug
+from local_worker.content.generator import ContentGenerator
+from local_worker.content.normalize import normalize_raw_items, read_draft, unique_slug
 from local_worker.content.review import ReviewService, ReviewStore
 from local_worker.content.validate import validate_content_items
 from local_worker.errors import ConfigError, ContentError, LocalWorkerError, ScrapeError
@@ -64,6 +65,7 @@ def build_parser() -> argparse.ArgumentParser:
             "sync-affiliate",
             "scrape",
             "content",
+            "brief",
             "export",
             "build",
             "deploy-pages",
@@ -414,6 +416,7 @@ def run_content(root: Path, settings: dict[str, Any]) -> Path:
         master_db_path,
         reviews=saved_reviews,
         deferred_out=deferred_ids,
+        drafts_dir=data_dir / "drafts",
     )
 
     if not new_items:
@@ -486,6 +489,106 @@ def run_content(root: Path, settings: dict[str, Any]) -> Path:
         logger.info("[content] synchronized content to Hugo site at %s", site_dir)
 
     return content_path
+
+
+def run_brief(root: Path, settings: dict[str, Any]) -> list[Path]:
+    """Write a writing brief per pending lead so an agent can draft it by hand.
+
+    The resulting `build/data/drafts/<item_id>.json` files are picked up by
+    `content` instead of calling an LLM (and are validated the same way).
+    """
+    data_dir = _data_dir(root, settings)
+    raw_payload = _read_json(data_dir / "raw_items.json")
+    entries = raw_payload.get("items")
+    if not isinstance(entries, list):
+        raise ContentError("raw_items.json requires an items array")
+    raw_items = [RawItem.from_dict(entry) for entry in entries if isinstance(entry, dict)]
+
+    existing_ids: set[str] = set()
+    content_path = data_dir / "content_items.json"
+    if content_path.exists():
+        for entry in _read_json(content_path).get("items") or []:
+            if isinstance(entry, dict):
+                existing_ids.add(str(entry.get("id") or ""))
+
+    drafts_dir = data_dir / "drafts"
+    briefs_dir = data_dir / "briefs"
+    drafts_dir.mkdir(parents=True, exist_ok=True)
+    briefs_dir.mkdir(parents=True, exist_ok=True)
+
+    generator = ContentGenerator(config=resolve_llm_settings(settings)).set_master_db_path(
+        root / "config/master-affiliate-db.json"
+    )
+
+    written: list[Path] = []
+    pending = 0
+    for raw in raw_items:
+        url = canonical_url(raw.source_url)
+        if not url:
+            continue
+        item_id = content_id(url, raw.title.strip())
+        if item_id in existing_ids:
+            continue
+        pending += 1
+        if read_draft(drafts_dir, item_id) is not None:
+            logger.info("[brief] draft already exists for %s; skipping", item_id)
+            continue
+
+        is_health = raw.category.strip().lower() in {"health", "medical", "wellness"}
+        generator.set_health_mode(is_health)
+        tokens = sorted(generator.ensure_tokens_loaded())
+        system_prompt, user_prompt = generator.build_prompts(raw)
+        draft_path = drafts_dir / f"{item_id}.json"
+
+        lines = [
+            f"# Content brief: {raw.title.strip()}",
+            "",
+            f"- item_id: `{item_id}`",
+            f"- source_url: {url}",
+            f"- category: {raw.category}",
+            f"- tags: {', '.join(raw.tags) or '-'}",
+            f"- affiliate_slug: {raw.affiliate_slug or '-'}",
+            "",
+            "Write the article yourself (e.g. with the Freebuff agent), then save it as",
+            f"`{draft_path.relative_to(root)}`: `content` reuses that draft instead of",
+            "calling the configured LLM model, and validates it with the same gates",
+            "(English only, 200+ words, allowlisted affiliate tokens, closed shortcodes).",
+            "",
+            "Required JSON shape:",
+            "",
+            "```json",
+            '{"title": "...", "summary": "...", "body_markdown": "..."}',
+            "```",
+            "",
+            'Use Hugo shortcodes exactly as `{{< affiliate name="TOKEN" >}}`; never',
+            "truncate one, and only use tokens from the allowlist below.",
+            "",
+            f"Allowlisted tokens: {', '.join(f'`{t}`' for t in tokens) or '(none)'}",
+            "",
+            "## System prompt",
+            "",
+            system_prompt,
+            "",
+            "## User prompt",
+            "",
+            user_prompt,
+            "",
+        ]
+        brief_path = briefs_dir / f"{item_id}.md"
+        brief_path.write_text("\n".join(lines), encoding="utf-8")
+        written.append(brief_path)
+        logger.info("[brief] wrote %s", brief_path)
+
+    if not pending:
+        logger.info("[brief] nothing to do: %d lead(s) already have content", len(raw_items))
+    else:
+        logger.info(
+            "[brief] %d pending lead(s), %d new brief(s) in %s",
+            pending,
+            len(written),
+            briefs_dir,
+        )
+    return written
 
 
 def run_export(root: Path, settings: dict[str, Any]) -> list[Path]:
@@ -860,6 +963,8 @@ def main() -> None:
             run_scrape(PROJECT_ROOT, settings)
         elif args.stage == "content":
             run_content(PROJECT_ROOT, settings)
+        elif args.stage == "brief":
+            run_brief(PROJECT_ROOT, settings)
         elif args.stage == "export":
             run_export(PROJECT_ROOT, settings)
         elif args.stage == "validate":

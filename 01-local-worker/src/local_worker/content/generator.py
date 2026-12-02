@@ -97,6 +97,13 @@ class ContentGenerator:
     def has_llm_credentials(self) -> bool:
         return bool(self.api_key.strip())
 
+    def ensure_tokens_loaded(self) -> dict[str, dict[str, Any]]:
+        """Load the affiliate token allowlist once per generator instance."""
+        if not self._tokens_loaded:
+            self.valid_tokens = self.load_active_affiliate_tokens()
+            self._tokens_loaded = True
+        return self.valid_tokens
+
     def load_active_affiliate_tokens(self) -> dict[str, dict[str, Any]]:
         """Load active product tokens from master affiliate DB for shortcode allowlisting."""
         if not self._master_db_path.exists():
@@ -140,15 +147,11 @@ class ContentGenerator:
         item is left unwritten to be retried on the next run.
         """
         # One generator lives for a whole pipeline run, so read the master DB only once.
-        if not self._tokens_loaded:
-            self.valid_tokens = self.load_active_affiliate_tokens()
-            self._tokens_loaded = True
+        self.ensure_tokens_loaded()
 
         if self.has_llm_credentials:
             try:
-                if self._use_health_mode:
-                    return self._call_health_llm(raw)
-                return self._call_llm(raw)
+                return self._generate_structured(*self.build_prompts(raw))
             except (httpx.HTTPError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
                 if self._is_topic_lead(raw):
                     # The template skeleton is English and would claim this id,
@@ -348,7 +351,23 @@ class ContentGenerator:
             )
         return title, body, truncate(summary, 280)
 
-    def _call_health_llm(self, raw: RawItem) -> tuple[str, str]:
+    def build_prompts(self, raw: RawItem) -> tuple[str, str]:
+        """Return the (system, user) prompt pair for this lead.
+
+        Shared by the LLM call and the `brief` stage, so a draft written outside
+        the pipeline follows exactly the same instructions and output contract.
+        """
+        if self._use_health_mode:
+            return self._health_prompts(raw)
+        return self._guide_prompts(raw)
+
+    def finalize_draft_payload(self, payload: dict[str, Any] | str) -> tuple[str, str, str]:
+        """Validate an externally written draft with the same gates as LLM output."""
+        self.ensure_tokens_loaded()
+        text = json.dumps(payload) if isinstance(payload, dict) else str(payload)
+        return self._finalize_llm_body(*self._parse_llm_json(text))
+
+    def _health_prompts(self, raw: RawItem) -> tuple[str, str]:
         token_lines = [
             f"- Token: `{token}` (product: {meta.get('product_name') or token})"
             for token, meta in self.valid_tokens.items()
@@ -367,7 +386,7 @@ class ContentGenerator:
                 "Allowlisted product tokens:\n" + "\n".join(token_lines) + "\n\n"
                 "body_markdown structure: # Title, ## The Issue, ## Biological Background, "
                 "## Recommended Solution (embed the shortcode here). Section headings must be "
-                "exactly these English headings."
+                "exactly these English headings.\n"
             )
         else:
             affiliate_rules = (
@@ -378,7 +397,7 @@ class ContentGenerator:
                 "   - summary: 120-155 characters, plain English, no clickbait.\n\n"
                 "body_markdown structure: # Title, ## The Issue, ## Biological Background, "
                 "## Recommended Solution (general, non-commercial guidance). "
-                "Section headings must be exactly these English headings."
+                "Section headings must be exactly these English headings.\n"
             )
 
         system_prompt = (
@@ -399,13 +418,13 @@ class ContentGenerator:
             "Write a complete educational article as JSON."
         )
 
-        return self._generate_structured(system_prompt, user_prompt)
+        return system_prompt, user_prompt
 
     def _is_topic_lead(self, raw: RawItem) -> bool:
         """Topic leads carry search metadata only, so the article must be written from scratch."""
         return "topic" in raw.tags
 
-    def _call_llm(self, raw: RawItem) -> tuple[str, str, str]:
+    def _guide_prompts(self, raw: RawItem) -> tuple[str, str]:
         is_topic_lead = self._is_topic_lead(raw)
         system_prompt = (
             "You are an expert editorial reviewer for an authoritative English-language buying "
@@ -437,7 +456,7 @@ class ContentGenerator:
             f"{body_label}: {raw.body[:3000]}"
         )
 
-        return self._generate_structured(system_prompt, user_prompt)
+        return system_prompt, user_prompt
 
     def _template_generate(self, raw: RawItem) -> tuple[str, str, str]:
         """Editorial structured synthesis ensuring clear sectioning and enough length."""

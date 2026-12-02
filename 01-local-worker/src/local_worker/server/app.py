@@ -38,6 +38,7 @@ from local_worker.server import offers as offer_store
 
 STAGES = (
     "scrape",
+    "brief",
     "content",
     "validate",
     "export",

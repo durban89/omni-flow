@@ -1,3 +1,4 @@
+import json
 from unittest.mock import MagicMock, patch
 
 from local_worker.content.normalize import normalize_raw_items
@@ -168,3 +169,50 @@ def test_normalize_converts_html_body_to_text() -> None:
     )
 
     assert items[0].body_markdown == "Hello\n\nWorld"
+
+
+def test_normalize_uses_external_draft(tmp_path) -> None:
+    drafts = tmp_path / "drafts"
+    drafts.mkdir()
+    item_id = content_id("https://example.com/post", "Example Post")
+    (drafts / f"{item_id}.json").write_text(
+        json.dumps(
+            {
+                "title": "Draft Written By Hand",
+                "summary": "A hand-written summary.",
+                "body_markdown": "word " * 220,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    items = normalize_raw_items(
+        [make_raw()], {"pipeline": {"max_items_per_run": 10}}, "", drafts_dir=drafts
+    )
+
+    assert items[0].title == "Draft Written By Hand"
+    assert items[0].word_count == 220
+
+
+def test_normalize_ignores_draft_that_fails_validation(tmp_path) -> None:
+    drafts = tmp_path / "drafts"
+    drafts.mkdir()
+    item_id = content_id("https://example.com/post", "Example Post")
+    (drafts / f"{item_id}.json").write_text(
+        json.dumps(
+            {
+                "title": "Bad Draft",
+                "summary": "Bad summary.",
+                "body_markdown": "这是一段中文正文。" * 60,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    items = normalize_raw_items(
+        [make_raw()], {"pipeline": {"max_items_per_run": 10}}, "", drafts_dir=drafts
+    )
+
+    # The rejected draft is not used; the raw lead body is kept instead.
+    assert items[0].title == "Example Post"
+    assert "\u4e2d\u6587" not in items[0].body_markdown
