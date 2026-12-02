@@ -39,7 +39,8 @@
 │       ├── affiliate_sync.py  # master DB 生成 Hugo 脱敏映射与 affiliate-offers.json
 │       └── kv_sync.py         # Cloudflare KV bulk put 生成与同步
 ├── tests/                     # 单元与集成测试
-└── build/                     # 构建产物（已忽略）
+├── drafts/                    # 人工/agent 手写稿（入库，content 优先使用）
+└── build/                     # 构建产物；data/ 下仅 content_items、review_state、lead_history 入库
 ```
 
 ## 流水线阶段
@@ -77,7 +78,22 @@ python -m local_worker.pipeline.run content   # 复用草稿，跳过 LLM，走�
 - 草稿优先于 LLM，但不绕过审核：新条目的状态仍是 `draft`，仍需 `review approve` 才会发布。
 - `drafts/` 位于 `01-local-worker/drafts/` 并**纳入 git**，换了电脑 clone 下来即可继续用；文件名就是 `item_id`，同一来源 URL + 标题在任何机器上算出的 id 相同。目录可用 `pipeline.drafts_dir` 覆盖。
 - `briefs/` 位于 `build/data/briefs/`（已 gitignore），属于可重建的中间产物；重跑 `brief` 不会覆盖已存在的草稿。
-- 已生成的文章在 `03-distribution/site/content/posts/`，同样纳入 git，因此新机器上 `build` 能直接复现站点。`config/settings.yaml`、affiliate 数据库、`.env` 仍属本机配置，不随仓库走（按 `README` 与 `docs/kv-setup.md` 重建）。
+- 已生成的文章在 `03-distribution/site/content/posts/`，同样纳入 git，因此新机器上 `build` 能直接复现站点。
+- 流水线状态 `build/data/content_items.json`、`review_state.json`、`lead_history.json` 也入库（其余 `build/data/*` 仍忽略）。前者记录 id/状态/词数，`review_state.json` 保存审核结论，`lead_history.json` 防止重复采集已覆盖的选题。
+- `config/settings.yaml`、`config/master-affiliate-db.json`、`.env`、`wrangler.toml` 仍属本机配置，不随仓库走（按根目录 `README` 与 `docs/kv-setup.md` 重建）。
+
+### 换一台电脑继续
+
+```bash
+git clone <repo> && cd <repo>
+cp config/settings.example.yaml config/settings.yaml   # 再填模型/限速/KV 配置
+cp config/master-affiliate-db.example.json config/master-affiliate-db.json  # 或从旧机器拷真实库
+uv sync
+cd 01-local-worker
+python -m local_worker.pipeline.run serve
+```
+
+拿到旧机器的 `config/settings.yaml`、`config/master-affiliate-db.json` 与 `.env` 直接拷贝更省事。之后顺序与本地一致：`scrape → brief →（写 drafts）→ content`，已有草稿和文章都会从 git 里恢复。
 
 ## 本地管理面板（serve）
 
@@ -90,7 +106,7 @@ python -m local_worker.pipeline.run serve          # http://127.0.0.1:8787/
 python -m local_worker.server --port 8787
 ```
 
-- 按钮触发 `scrape` / `content` / `validate` / `export` / `build` / `deploy-pages` / `deploy-worker` / `sync-affiliate` / `sync-kv`；每次点击都会以**子进程**运行现有 CLI 阶段，日志实时显示在页面上，同一时间只允许一个任务。
+- 按钮触发 `scrape` / `brief` / `content` / `validate` / `export` / `build` / `deploy-pages` / `deploy-worker` / `sync-affiliate` / `sync-kv`；每次点击都会以**子进程**运行现有 CLI 阶段，日志实时显示在页面上，同一时间只允许一个任务。
 - 「同步 Pages」会先构建站点再执行 `wrangler pages deploy`，点击时会二次确认（页头 chip 显示目标项目名）。它只发布 Pages，不部署 Worker；需要 `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID`（或 `wrangler login` 会话），缺失时错误会显示在运行日志里。
 - 「部署 Worker」在 `02-cloudflare/worker` 执行 `npx wrangler deploy`，点击时会二次确认（页头 chip 显示 `cloudflare.worker_name`）。它不会先构建 Pages，也不写 KV；Worker 名与 KV 绑定都按右侧模式选择（`test` → `condom-iq-router-dev` + `condom-iq-dev`，`production` → `condom-iq-router` + `condom-iq`），不会覆盖线上 Worker。`wrangler.toml` 缺失时会直接报错并提示复制模板。
 - 右侧模式下拉框不只传给任务：切换后页头 chip 与两个部署按钮的确认文案都会刷新，显示该模式实际会用的 Pages 项目和 Worker。

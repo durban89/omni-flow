@@ -13,6 +13,15 @@ node_modules/
 02-cloudflare/worker/.wrangler/
 
 01-local-worker/build/
+# Pipeline state that cannot be rebuilt: current items, review decisions, and
+# the dedupe history that stops scrape from re-fetching covered topics.
+!01-local-worker/build/
+01-local-worker/build/*
+!01-local-worker/build/data/
+01-local-worker/build/data/*
+!01-local-worker/build/data/content_items.json
+!01-local-worker/build/data/review_state.json
+!01-local-worker/build/data/lead_history.json
 03-distribution/site/public/
 03-distribution/site/resources/
 
